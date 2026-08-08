@@ -31,11 +31,13 @@ export type VoiceCallOptions = {
     }) => void;
     /** 麦克风权限被拒 */
     onMicDenied?: () => void;
-    /** 说完静音多久算说完，默认 900ms */
+    /** 说完静音多久算说完，默认 650ms */
     silenceMs?: number;
 };
 export type VoiceCall = {
     phase: CallPhase;
+    /** 录音时的实时音量 0-1，用来画波形 */
+    level: number;
     active: boolean;
     /** 最近一次识别出的用户原话（可用于界面回显，确认有没有听错） */
     lastHeard: string;

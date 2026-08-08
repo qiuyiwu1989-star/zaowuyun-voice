@@ -23,13 +23,20 @@ export function recorderSupported(): boolean {
 
 export async function startVoiceCapture(opts: {
   onResult: (wav: Blob) => void;
+  /** 实时音量回调（0-1），用于画输入波形。每帧一次，约每 85ms */
+  onLevel?: (level: number) => void;
   onNoSpeech?: () => void;
   onError?: (e: unknown) => void;
   silenceMs?: number; // 语音后静音多久算说完
   maxMs?: number; // 单段最长
   noSpeechMs?: number; // 一直没说话多久放弃
+  /**
+   * 对讲机模式（按住说话）：**不靠静音自动收尾**，只在调用 stop() 时结束。
+   * 适合嘈杂环境或想说长句——VAD 会在句中停顿处误判"说完了"，按住说没这问题。
+   */
+  pushToTalk?: boolean;
 }): Promise<VoiceCapture> {
-  const silenceMs = opts.silenceMs ?? 900;
+  const silenceMs = opts.silenceMs ?? 650;
   const maxMs = opts.maxMs ?? 20000;
   const noSpeechMs = opts.noSpeechMs ?? 9000;
 
@@ -81,15 +88,35 @@ export async function startVoiceCapture(opts: {
     ctx.close().catch(() => {});
   }
 
+  const TARGET_RATE = 16000; // ASR 的标准采样率，再高对识别无增益
+
+  /** 线性重采样到 16kHz —— 上传体积降到约 1/3，移动网络下省的时间很可观 */
+  function downsample(input: Float32Array, from: number, to: number): Float32Array {
+    if (from <= to) return input;
+    const ratio = from / to;
+    const out = new Float32Array(Math.floor(input.length / ratio));
+    for (let i = 0; i < out.length; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const a = input[idx] || 0;
+      const b = input[idx + 1] ?? a;
+      out[i] = a + (b - a) * frac; // 线性插值，够用且便宜
+    }
+    return out;
+  }
+
   function encodeWav(): Blob {
     let len = 0;
     for (const c of chunks) len += c.length;
-    const pcm = new Float32Array(len);
+    const raw = new Float32Array(len);
     let o = 0;
     for (const c of chunks) {
-      pcm.set(c, o);
+      raw.set(c, o);
       o += c.length;
     }
+    const pcm = downsample(raw, rate, TARGET_RATE);
+    const outRate = rate > TARGET_RATE ? TARGET_RATE : rate;
     const buf = new ArrayBuffer(44 + pcm.length * 2);
     const view = new DataView(buf);
     const w = (off: number, s: string) => {
@@ -102,8 +129,8 @@ export async function startVoiceCapture(opts: {
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true); // PCM
     view.setUint16(22, 1, true); // mono
-    view.setUint32(24, rate, true);
-    view.setUint32(28, rate * 2, true);
+    view.setUint32(24, outRate, true);
+    view.setUint32(28, outRate * 2, true);
     view.setUint16(32, 2, true);
     view.setUint16(34, 16, true);
     w(36, "data");
@@ -134,6 +161,12 @@ export async function startVoiceCapture(opts: {
     for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
     const rms = Math.sqrt(sum / input.length);
 
+    // 给界面画波形：把 RMS 压到 0-1，低音量也能看出起伏
+    if (opts.onLevel) {
+      const norm = Math.min(1, Math.sqrt(rms) * 4.6);
+      opts.onLevel(norm);
+    }
+
     // 头几帧估噪声底
     if (calibFrames < 4) {
       noiseFloor = Math.min(noiseFloor, rms) * 0.5 + noiseFloor * 0.5;
@@ -147,6 +180,12 @@ export async function startVoiceCapture(opts: {
       lastVoice = now;
     }
 
+    // 对讲机模式：静音不收尾，全听用户松手（只保留最长时长兜底）
+    if (opts.pushToTalk) {
+      if (now - t0 > maxMs) finalize(speechStarted);
+      return;
+    }
+
     if (speechStarted && now - lastVoice > silenceMs) {
       finalize(true);
     } else if (!speechStarted && now - t0 > noSpeechMs) {
@@ -157,7 +196,7 @@ export async function startVoiceCapture(opts: {
   };
 
   return {
-    stop: () => finalize(speechStarted || chunks.length > 6),
+    stop: () => finalize(opts.pushToTalk ? chunks.length > 3 : speechStarted || chunks.length > 6),
     cancel: () => {
       if (done) return;
       done = true;

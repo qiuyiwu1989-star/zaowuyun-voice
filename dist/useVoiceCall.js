@@ -9,6 +9,7 @@ export function useVoiceCall(opts) {
     const [phase, setPhase] = useState("idle");
     const [active, setActive] = useState(false);
     const [lastHeard, setLastHeard] = useState("");
+    const [level, setLevel] = useState(0);
     const [supported, setSupported] = useState(false);
     const captureRef = useRef(null);
     const capturingRef = useRef(false); // 同步门闩，防重入
@@ -35,6 +36,7 @@ export function useVoiceCall(opts) {
         const done = () => {
             capturingRef.current = false;
             captureRef.current = null;
+            setLevel(0);
         };
         const relisten = () => {
             if (activeRef.current)
@@ -42,7 +44,8 @@ export function useVoiceCall(opts) {
         };
         try {
             const cap = await startVoiceCapture({
-                silenceMs: optsRef.current.silenceMs ?? 900,
+                silenceMs: optsRef.current.silenceMs ?? 650,
+                onLevel: setLevel,
                 onResult: async (wav) => {
                     done();
                     if (stale())
@@ -66,6 +69,9 @@ export function useVoiceCall(opts) {
                     if (!text)
                         return relisten();
                     setLastHeard(text);
+                    // 建新队列前必须停掉旧的：每个队列有独立的 AudioContext 和时间游标，
+                    // 两个同时活着会各排各的时间轴 → 声音重叠
+                    stopSpeaking();
                     // 交给调用方的 LLM；它用 say/doneSaying 把结果推回来
                     const q = createSpeechQueue({
                         url: optsRef.current.ttsUrl,
@@ -142,6 +148,6 @@ export function useVoiceCall(opts) {
         captureRef.current?.cancel();
         queueRef.current?.stop();
     }, []);
-    return { phase, active, lastHeard, supported, start, end, interrupt };
+    return { phase, active, level, lastHeard, supported, start, end, interrupt };
 }
 //# sourceMappingURL=useVoiceCall.js.map

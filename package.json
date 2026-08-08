@@ -1,6 +1,6 @@
 {
   "name": "zaowuyun-voice",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "语音交互能力模组：录音+静音检测、句级流式朗读、完整通话状态机。从「问道」抽出，含小米 MiMo 服务端代理。",
   "license": "MIT",
   "repository": {
