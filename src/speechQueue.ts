@@ -7,6 +7,8 @@ export type SpeechQueue = {
   push: (text: string) => void; // 追加一段待读文本（一句/一小节）
   end: () => void; // 声明不再有新文本，播完触发 onDrain
   stop: () => void; // 立即停止并释放
+  /** 诊断用：underruns = 数据晚到、被迫重排的次数。真机还卡就据此调 leadSec */
+  stats: () => { underruns: number };
 };
 
 type AudioCtor = typeof AudioContext;
@@ -64,10 +66,27 @@ export function createSpeechQueue(opts: {
   voice?: string;
   onStart?: () => void; // 第一声真正播出时
   onDrain?: () => void; // 全部播完（自然结束）时
+  /** 被浏览器自动播放策略挡住（AudioContext suspended）。上层可提示"点一下页面开启声音" */
+  onBlocked?: () => void;
+  // —— 抗抖动三件套（2026-08 球球老师真机踩出来的）——
+  /** 起播抖动缓冲，默认 0.35s。太小则任一分片晚到就断音 */
+  leadSec?: number;
+  /** 攒够多少秒再排一个音频节点，默认 0.25s。分片太碎会让时序绷太紧 */
+  minPieceSec?: number;
+  /** 最多几个 TTS 请求在途，默认 2（1 个在播 + 1 个预取） */
+  maxInflight?: number;
 }): SpeechQueue {
   const Ctor =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: AudioCtor }).webkitAudioContext;
+
+  // —— 抗抖动三件套（2026-08-08 球球老师真机验证，从 sync 分支移植）——
+  // 真机反馈"TTS 很卡"，但生产日志全是 200、零错误——不是请求失败，是播放在抖。
+  const LEAD_SEC = opts.leadSec ?? 0.35;
+  const MIN_PIECE_SEC = opts.minPieceSec ?? 0.25;
+  const MAX_INFLIGHT = opts.maxInflight ?? 2;
+  let inflight = 0;
+  let underruns = 0; // 数据晚到、被迫重排的次数，诊断用
 
   let ctx: AudioContext | null = null;
   let nextTime = 0;
@@ -106,6 +125,8 @@ export function createSpeechQueue(opts: {
     const src = c.createBufferSource();
     src.buffer = buf;
     src.connect(c.destination);
+    // nextTime 落后于当前时间 = 数据晚到、已经断了一次
+    if (nextTime < c.currentTime) underruns++;
     const at = Math.max(nextTime, c.currentTime + 0.02);
     src.start(at);
     nextTime = at + buf.duration;
@@ -121,42 +142,74 @@ export function createSpeechQueue(opts: {
     } catch {
       /* 某些浏览器无需 resume */
     }
+    // 浏览器自动播放策略：没有用户手势时 AudioContext 会停在 suspended，
+    // 这时把音频排进去是**静默失败**——听不到任何声音，也没有报错。
+    // 挂一次性手势监听自愈，并通知上层可以提示用户。
+    if (c.state === "suspended") {
+      opts.onBlocked?.();
+      const unlock = () => {
+        c.resume().catch(() => {});
+        window.removeEventListener("pointerdown", unlock);
+        window.removeEventListener("keydown", unlock);
+      };
+      window.addEventListener("pointerdown", unlock, { once: true });
+      window.addEventListener("keydown", unlock, { once: true });
+    }
     if (stopped) return null;
     if (!started) {
       started = true;
-      nextTime = c.currentTime + 0.12;
+      // 原来是 0.12s——手机网络上任何一个分片晚到超过 120ms，nextTime 就落到
+      // currentTime 后面，被迫改排到"现在+0.02"，产生一个能听见的断点，
+      // 而且之后每次晚到都再断一次。实测表现就是"TTS 很卡"。
+      nextTime = c.currentTime + LEAD_SEC;
       opts.onStart?.();
     }
     return c;
   }
 
-  async function synth(text: string) {
-    if (stopped) return;
+  /** 一次合成的"预约"：要么直接命中缓存，要么是一个已经发出去的请求 */
+  type Fired = { cached?: CachedAudio; res?: Promise<Response | null>; counted: boolean };
 
-    // 缓存命中：重听同一段不再花钱合成
-    const key = cacheKey(text, opts.voice);
-    const hit = cacheGet(key);
-    if (hit) {
-      if (!(await ensureStarted())) return;
-      schedule(hit.pcm, hit.rate);
-      return;
-    }
-
+  /**
+   * 发起一次 TTS 请求（不读 body），或直接返回缓存命中。
+   * 提前发能把 TTS 的固定启动开销和上一句的播放重叠掉——但不能无限提前，
+   * 否则正在播的那句要跟后面所有句子抢带宽，分片更容易晚到就卡。
+   */
+  function fire(text: string): Fired {
+    const hit = cacheGet(cacheKey(text, opts.voice));
+    if (hit) return { cached: hit, counted: false };
     const ac = new AbortController();
     controllers.push(ac);
-
-    let res: Response;
-    try {
-      res = await fetch(opts.url, {
+    inflight++;
+    return {
+      counted: true,
+      res: fetch(opts.url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(opts.voice ? { text, voice: opts.voice } : { text }),
         signal: ac.signal,
-      });
+      }).catch(() => null),
+    };
+  }
+
+  async function synth(text: string, pre: Fired) {
+    if (stopped) return;
+
+    const key = cacheKey(text, opts.voice);
+    // 缓存命中：重听同一段不再花钱合成
+    if (pre.cached) {
+      if (!(await ensureStarted())) return;
+      schedule(pre.cached.pcm, pre.cached.rate);
+      return;
+    }
+
+    let res: Response | null;
+    try {
+      res = (await pre.res) ?? null;
     } catch {
       return;
     }
-    if (stopped || !res.ok || !res.body) return;
+    if (stopped || !res || !res.ok || !res.body) return;
 
     const rate = Number(res.headers.get("x-sample-rate")) || 24000;
     if (!(await ensureStarted())) return;
@@ -165,6 +218,28 @@ export function createSpeechQueue(opts: {
     let leftover: Uint8Array | null = null;
     const collected: Float32Array<ArrayBuffer>[] = []; // 收全了存进缓存，供重听复用
     let complete = false;
+    // 攒够一定时长再排一个节点：网络分片可能很碎（实测 2 秒音频能切成 40 片），
+    // 一片一个 AudioBufferSourceNode 会让时序绷得极紧，一点抖动就是可听见的断点。
+    let pend: Uint8Array[] = [];
+    let pendBytes = 0;
+    const minBytes = Math.floor(rate * 2 * MIN_PIECE_SEC); // int16 = 2 字节/采样
+
+    const flushPieces = () => {
+      if (!pendBytes) return;
+      const merged = new Uint8Array(pendBytes);
+      let o = 0;
+      for (const pc of pend) {
+        merged.set(pc, o);
+        o += pc.length;
+      }
+      pend = [];
+      pendBytes = 0;
+      const int16 = new Int16Array(merged.buffer, 0, merged.length / 2);
+      const f32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 32768;
+      collected.push(f32);
+      schedule(f32, rate);
+    };
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array>;
       try {
@@ -193,14 +268,11 @@ export function createSpeechQueue(opts: {
       if (usable < bytes.length) leftover = bytes.slice(usable);
       if (usable === 0) continue;
 
-      const slice = bytes.slice(0, usable);
-      const int16 = new Int16Array(slice.buffer, 0, usable / 2);
-      const f32 = new Float32Array(int16.length);
-      for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 32768;
-
-      collected.push(f32);
-      schedule(f32, rate);
+      pend.push(bytes.slice(0, usable));
+      pendBytes += usable;
+      if (pendBytes >= minBytes) flushPieces();
     }
+    flushPieces(); // 收尾：不足一片的也要播，否则每句最后一小截被吞掉
 
     // 完整收到才入缓存（中途被打断的是残段，缓存了会放出半句）
     if (complete && !stopped && collected.length) {
@@ -221,8 +293,15 @@ export function createSpeechQueue(opts: {
       const t = text.trim();
       if (!t || stopped) return;
       pending++;
+      // 播放顺序始终由 chain 串行保证（谁先 push 谁先排上 nextTime），不会串句。
+      const early = inflight < MAX_INFLIGHT ? fire(t) : null;
       chain = chain
-        .then(() => synth(t))
+        .then(() => {
+          const f = early ?? fire(t);
+          return synth(t, f).finally(() => {
+            if (f.counted) inflight = Math.max(0, inflight - 1);
+          });
+        })
         .catch(() => {})
         .then(() => {
           pending--;
@@ -232,6 +311,9 @@ export function createSpeechQueue(opts: {
     end() {
       ended = true;
       maybeDrain();
+    },
+    stats() {
+      return { underruns };
     },
     stop() {
       if (stopped) return;

@@ -1,6 +1,6 @@
 {
   "name": "zaowuyun-voice",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "语音交互能力模组：录音+静音检测、句级流式朗读、完整通话状态机。从「问道」抽出，含小米 MiMo 服务端代理。",
   "license": "MIT",
   "repository": {
@@ -34,7 +34,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "test": "node test/speechqueue-jitter.test.mjs"
   },
   "peerDependencies": {
     "react": ">=18"
